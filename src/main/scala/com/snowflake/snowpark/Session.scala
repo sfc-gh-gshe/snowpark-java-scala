@@ -64,6 +64,8 @@ class Session private (private[snowpark] val conn: ServerConnection) extends Log
   private val STAGE_PREFIX = "@"
   // URI and file name with md5
   private val classpathURIs = new ConcurrentHashMap[URI, Option[String]]().asScala
+  // (length, lastModified) of each local file dependency when its md5 was last computed
+  private val localDependencyStamps = new ConcurrentHashMap[URI, (Long, Long)]().asScala
   private val sessionStage = randomNameForTempObject(TempObjectType.Stage)
   private var stageCreated = false
   // For UDFs registered from within a stored proc, the snowpark jar is already in the imports
@@ -248,7 +250,9 @@ class Session private (private[snowpark] val conn: ServerConnection) extends Log
       if (file.isDirectory) {
         classpathURIs.put(file.toURI, None)
       } else {
+        val stamp = (file.length(), file.lastModified())
         classpathURIs.put(file.toURI, Some(s"${Utils.calculateMD5(file)}/${file.getName}"))
+        localDependencyStamps.put(file.toURI, stamp)
       }
     }
     conn.telemetry.reportAddDependency()
@@ -265,7 +269,9 @@ class Session private (private[snowpark] val conn: ServerConnection) extends Log
     if (trimmedPath.startsWith(STAGE_PREFIX)) {
       classpathURIs.remove(new URI(trimmedPath))
     } else {
-      classpathURIs.remove(new File(trimmedPath).toURI)
+      val uri = new File(trimmedPath).toURI
+      classpathURIs.remove(uri)
+      localDependencyStamps.remove(uri)
     }
   }
 
@@ -423,13 +429,15 @@ class Session private (private[snowpark] val conn: ServerConnection) extends Log
     val stageFileList = listFilesInStage(stageLocation)
     classpathURIs.flatMap {
       // local file
-      case (uri, Some(fileName)) =>
-        val file = new File(uri)
+      case (uri, Some(_)) =>
         Some(Future {
+          // The file may have changed since addDependency(), so the staged name is recomputed
+          // here; otherwise a stale copy already on the stage would be reused.
+          val fileName = refreshLocalFileDependency(uri)
           if (stageFileList.contains(fileName)) {
             logInfo(s"$fileName exists on $stageLocation, skipped")
           } else {
-            doUpload(file.toURI, stageLocation)
+            doUpload(uri, stageLocation)
           }
           s"$stageLocation/$fileName"
         }(getExecutionContext))
@@ -443,6 +451,29 @@ class Session private (private[snowpark] val conn: ServerConnection) extends Log
           None
         }
     }.toSeq
+  }
+
+  /*
+   * Returns the "md5/fileName" stage name of a local file dependency, recomputing the md5 when
+   * the file's length or last modified time differs from when it was last computed.
+   */
+  private def refreshLocalFileDependency(uri: URI): String = {
+    val file = new File(uri)
+    if (!file.isFile) {
+      throw new FileNotFoundException(s"File ${file.getAbsolutePath} not found")
+    }
+    // Read the stamp before hashing so a concurrent modification triggers a rehash next time.
+    val stamp = (file.length(), file.lastModified())
+    (classpathURIs.get(uri).flatten, localDependencyStamps.get(uri)) match {
+      case (Some(fileName), Some(`stamp`)) => fileName
+      case _ =>
+        val fileName = s"${Utils.calculateMD5(file)}/${file.getName}"
+        // Don't re-add a dependency removed concurrently by removeDependency().
+        if (classpathURIs.replace(uri, Some(fileName)).isDefined) {
+          localDependencyStamps.put(uri, stamp)
+        }
+        fileName
+    }
   }
 
   // Package private for tests

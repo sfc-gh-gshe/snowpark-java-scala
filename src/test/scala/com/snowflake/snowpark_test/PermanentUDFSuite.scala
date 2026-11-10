@@ -2072,6 +2072,50 @@ class PermanentUDFSuite extends TestData {
       runQuery(s"drop stage if exists $stageName1", session)
     }
   }
+
+  test("UDF picks up local jar dependency modified after addDependency") {
+    val stageName1 = randomName()
+    val funcName1 = randomName()
+    val funcName2 = randomName()
+    val fileName = "file1.csv"
+    val jarFile = tempDirectory1.getAbsolutePath + "/" + s"modified_$fileName.jar"
+    def writeJar(content: String): Unit = {
+      val jarStream = new JarOutputStream(new FileOutputStream(jarFile))
+      jarStream.putNextEntry(new java.util.jar.JarEntry(fileName))
+      jarStream.write(content.getBytes())
+      jarStream.closeEntry()
+      jarStream.close()
+    }
+    try {
+      runQuery(s"create or replace stage $stageName1", session)
+      writeJar("abc,123")
+      session.addDependency(jarFile)
+      val df1 = session.createDataFrame(Seq(fileName)).toDF(Seq("a"))
+
+      val readFileUDF = (name: String) => {
+        val inputStream = classOf[com.snowflake.snowpark.DataFrame]
+          .getResourceAsStream("/" + name)
+        if (inputStream == null) {
+          throw new Exception("Can't find file " + name)
+        }
+        scala.io.Source.fromInputStream(inputStream).mkString
+      }
+
+      session.udf.registerPermanent(funcName1, readFileUDF, stageName1)
+      checkAnswer(df1.select(callUDF(funcName1, df1("a"))), Seq(Row("abc,123")))
+
+      // Rebuild the jar in place without calling addDependency() again.
+      writeJar("def,456789")
+      session.udf.registerPermanent(funcName2, readFileUDF, stageName1)
+      checkAnswer(df1.select(callUDF(funcName2, df1("a"))), Seq(Row("def,456789")))
+    } finally {
+      runQuery(s"drop function if exists $funcName1(STRING)", session)
+      runQuery(s"drop function if exists $funcName2(STRING)", session)
+      session.removeDependency(jarFile)
+      removeFile(jarFile, session)
+      runQuery(s"drop stage if exists $stageName1", session)
+    }
+  }
   // session.file.put is not supported in stored procs
   test("UDF read file with staged file", JavaStoredProcExclude) {
     val stageName1 = randomName()
